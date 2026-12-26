@@ -4674,7 +4674,9 @@ mod shortcut_tests {
         );
         assert!(texts.iter().any(|text| text.contains("Default")));
         assert!(texts.iter().any(|text| text == "Reset"));
-        assert!(texts.iter().any(|text| text == "Ctrl"));
+        let expected_mod =
+            crate::keybindings::chord_caps(Binding::parse("Mod+K").unwrap().chords[0])[0].clone();
+        assert!(texts.iter().any(|text| text == &expected_mod));
     }
 
     #[test]
@@ -4740,7 +4742,8 @@ mod shortcut_tests {
         assert!(texts.iter().any(|text| text.contains("Space adds a chord")));
         assert!(texts.iter().any(|text| text.contains("Reset Session")));
         assert!(texts.iter().any(|text| text.contains("Search sessions")));
-        assert!(texts.iter().any(|text| text == "Ctrl"));
+        let expected_mod = crate::keybindings::chord_caps(view.capturer.chords()[0])[0].clone();
+        assert!(texts.iter().any(|text| text == &expected_mod));
         assert!(texts.iter().any(|text| text == "K"));
     }
 
