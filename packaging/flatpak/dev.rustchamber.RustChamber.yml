@@ -1,4 +1,4 @@
-# Flathub manifest.
+﻿# Flathub manifest.
 #
 # The `tag` source must point at the public release tag. Add the matching
 # `commit` before submitting to Flathub, or let the Flathub review ask for it.
@@ -55,5 +55,5 @@ modules:
       - type: git
         url: https://github.com/rustchamber/rustchamber.git
         tag: v0.4.0
-        commit: e7cb1ec07cc4106e970e95e634bddd70e3588a05
+        commit: f40cfd92b1ef99593c1846c01e36b9fec5d836ad
       - cargo-sources.json
