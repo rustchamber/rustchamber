@@ -911,7 +911,14 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber, session_id: Option<String>, home
             }
         }
         let scroll = ScrollArea::vertical()
-            .id_salt(("composer-editor", &session_id))
+            // Fresh salt: discard persisted scroll targets left by the old
+            // always-BOTTOM caret follow, which could point at an
+            // unreachable negative offset and repaint forever.
+            .id_salt(("composer-editor-v2", &session_id))
+            // Caret following is a visibility correction, not an animated
+            // navigation: apply it instantly instead of storing an
+            // animated scroll target that requests repaints until arrival.
+            .animated(false)
             .max_height(EDITOR_MAX_HEIGHT)
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -1518,9 +1525,23 @@ fn caret_follow(
         .pos_from_cursor(range.primary)
         .translate(output.galley_pos.to_vec2());
     let clip = output.text_clip_rect;
-    if caret.top() < clip.top() + 1.0 || caret.bottom() > clip.bottom() - 1.0 {
-        ui.scroll_to_rect(caret, Some(Align::BOTTOM));
+    if caret_needs_scroll(caret, clip, output.galley.rect.height()) {
+        // Nearest edge: a caret just below the clip should reveal from the
+        // bottom, a caret just above from the top. Forcing BOTTOM for an
+        // already-visible caret posts an unreachable scroll target.
+        ui.scroll_to_rect(caret, None);
     }
+}
+
+/// Whether the caret is clipped outside the visible editor rect.
+///
+/// Content that fits the clip rect can never need scrolling, and a caret
+/// sitting exactly on a clip edge is already visible; requiring real
+/// clipping (with a small tolerance for sub-pixel layout) keeps an empty
+/// or fully visible editor from requesting a scroll every frame.
+fn caret_needs_scroll(caret: Rect, clip: Rect, galley_height: f32) -> bool {
+    galley_height > clip.height()
+        && (caret.top() < clip.top() - 0.5 || caret.bottom() > clip.bottom() + 0.5)
 }
 
 fn click_lands_below_text(rect: Rect, text_bottom: f32, pos: Option<Pos2>) -> bool {
@@ -4788,5 +4809,40 @@ mod tests {
             "/new-extensionish"
         );
         assert_eq!(expand_extension_command("hello").0, "hello");
+    }
+
+    fn rect(top: f32, height: f32) -> Rect {
+        Rect::from_min_size(Pos2::new(0.0, top), Vec2::new(100.0, height))
+    }
+
+    #[test]
+    fn caret_inside_or_on_the_clip_edge_needs_no_scroll() {
+        let clip = rect(26.0, 17.0);
+        // Empty editor: zero-height caret at the clip top-left, galley no
+        // taller than the clip. The old edge test scrolled here every frame.
+        assert!(!caret_needs_scroll(rect(26.0, 0.0), clip, 17.0));
+        assert!(!caret_needs_scroll(rect(26.0, 17.0), clip, 17.0));
+        // Sub-pixel rounding at either edge is still visible.
+        assert!(!caret_needs_scroll(rect(25.75, 17.0), clip, 17.0));
+        assert!(!caret_needs_scroll(rect(26.0, 17.25), clip, 17.0));
+    }
+
+    #[test]
+    fn clipped_caret_still_follows_when_content_overflows() {
+        let clip = rect(26.0, 100.0);
+        // Caret below the visible rect in taller content.
+        assert!(caret_needs_scroll(rect(200.0, 17.0), clip, 400.0));
+        // Caret above the visible rect in taller content.
+        assert!(caret_needs_scroll(rect(0.0, 17.0), clip, 400.0));
+    }
+
+    #[test]
+    fn fitting_content_never_needs_a_scroll_target() {
+        // Even a caret nominally outside the clip cannot be helped by
+        // scrolling when nothing overflows; requesting a target offset
+        // here is what produced the perpetual repaint.
+        let clip = rect(26.0, 100.0);
+        assert!(!caret_needs_scroll(rect(200.0, 17.0), clip, 100.0));
+        assert!(!caret_needs_scroll(rect(0.0, 17.0), clip, 17.0));
     }
 }
