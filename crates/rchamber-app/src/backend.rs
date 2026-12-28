@@ -1318,11 +1318,7 @@ impl Inner {
             return;
         };
         tracing::debug!("bootstrapping OpenCode client");
-        let agents = with_retry(|| {
-            let client = client.clone();
-            async move { client.agents().await }
-        })
-        .await;
+        let agents = load_agents(|| client.agents()).await;
         let commands = with_retry(|| {
             let client = client.clone();
             async move { client.commands().await }
@@ -8049,6 +8045,24 @@ async fn fetch_catalog(
     (models, providers)
 }
 
+// During cold startup OpenCode can return HTTP 200 with an empty agent list
+// before registering Build and Plan. Keep genuinely empty catalogs bounded.
+async fn load_agents<T, F, Fut>(mut fetch: F) -> Result<Vec<T>, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>, ApiError>>,
+{
+    let mut agents = with_retry(&mut fetch).await?;
+    for _ in 0..5 {
+        if !agents.is_empty() {
+            break;
+        }
+        tokio::time::sleep(CATALOG_POLL_INTERVAL).await;
+        agents = with_retry(&mut fetch).await?;
+    }
+    Ok(agents)
+}
+
 async fn with_retry<T, F, Fut>(mut call: F) -> Result<T, ApiError>
 where
     F: FnMut() -> Fut,
@@ -9207,6 +9221,15 @@ impl Drop for Inner {
 mod tests {
     use super::*;
     use rchamber_ext::HostEffect;
+
+    #[tokio::test]
+    async fn bootstrap_retries_empty_agents_until_builtins_are_ready() {
+        let mut replies = [vec![], vec!["build", "plan"]].into_iter();
+        let agents = load_agents(|| std::future::ready(Ok(replies.next().unwrap())))
+            .await
+            .unwrap();
+        assert_eq!(agents, ["build", "plan"]);
+    }
 
     #[test]
     fn confines_extension_paths_to_the_project() {
