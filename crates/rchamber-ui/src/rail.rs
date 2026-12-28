@@ -1,7 +1,11 @@
+use std::collections::HashSet;
+
 use eframe::egui::{
     self, Align, CornerRadius, Layout, Pos2, Rect, Response, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
+use rchamber_api::models::Session;
 use rchamber_app::Action;
+use rchamber_app::AppModel;
 use rchamber_app::ProjectEntry;
 use rchamber_app::workspace::paths_match;
 
@@ -37,11 +41,10 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
         .cloned()
         .collect();
     let active_id = active_project(app);
-    let running: Vec<String> = projects
-        .iter()
-        .filter(|project| project_running(app, &project.id))
-        .map(|project| project.id.clone())
-        .collect();
+    // Resolve ownership once per running session. Iterating projects outside
+    // would repeat the whole session scan (and its directory canonicalization)
+    // for every project on every frame.
+    let running = running_project_ids(&app.model);
     let mut config = panel_config::load(ui.ctx());
     let visible_panels = config.visible_panels();
     let mut dragged = ui.data(|data| data.get_temp::<RailPanel>(surface_drag_id()));
@@ -77,7 +80,7 @@ pub fn show(ui: &mut Ui, app: &mut RustChamber) {
                         }
                         for project in &projects {
                             let active = active_id.as_deref() == Some(project.id.as_str());
-                            let busy = running.iter().any(|id| id == &project.id);
+                            let busy = running.contains(&project.id);
                             let response = project_item(
                                 ui,
                                 &p,
@@ -264,9 +267,8 @@ fn active_project(app: &RustChamber) -> Option<String> {
         })
 }
 
-fn session_running(app: &RustChamber, session: &rchamber_api::models::Session) -> bool {
-    if let Some(chat) = app
-        .model
+fn session_running(model: &AppModel, session: &Session) -> bool {
+    if let Some(chat) = model
         .active
         .as_ref()
         .filter(|chat| chat.session.id == session.id)
@@ -280,15 +282,18 @@ fn session_running(app: &RustChamber, session: &rchamber_api::models::Session) -
     }
 }
 
-fn project_running(app: &RustChamber, project_id: &str) -> bool {
-    app.model.sessions.iter().any(|session| {
-        session.time.archived.is_none()
-            && app
-                .model
-                .project_for_session(session)
-                .is_some_and(|project| project.id == project_id)
-            && session_running(app, session)
-    })
+/// Project ids with at least one non-archived running session.
+///
+/// Uses `AppModel::project_for_session` unchanged so saved id, remote server
+/// and canonical/symlink directory resolution keep their existing precedence.
+fn running_project_ids(model: &AppModel) -> HashSet<String> {
+    model
+        .sessions
+        .iter()
+        .filter(|session| session.time.archived.is_none() && session_running(model, session))
+        .filter_map(|session| model.project_for_session(session))
+        .map(|project| project.id.clone())
+        .collect()
 }
 
 fn monogram(name: &str) -> String {
@@ -636,6 +641,9 @@ fn activate_extension(app: &mut RustChamber, id: &str) {
 
 #[cfg(test)]
 mod tests {
+    use rchamber_api::models::{LocationRef, SessionTime};
+    use rchamber_app::Chat;
+
     use super::*;
 
     fn row(panel: RailPanel, top: f32) -> (RailPanel, Rect) {
@@ -657,5 +665,141 @@ mod tests {
         assert_eq!(rail_drop_target(&rows, 3, 10.0), Some(0));
         assert_eq!(rail_drop_target(&rows, 1, 40.0), None);
         assert_eq!(rail_drop_target(&[], 0, 0.0), None);
+    }
+
+    fn project(id: &str, canonical: String, server: Option<&str>) -> ProjectEntry {
+        ProjectEntry {
+            id: id.into(),
+            canonical,
+            name: id.into(),
+            name_override: None,
+            color: None,
+            hidden: false,
+            added_at: 0.0,
+            server: server.map(str::to_string),
+        }
+    }
+
+    fn session(id: &str, project_id: &str, directory: Option<String>, busy: bool) -> Session {
+        Session {
+            id: id.into(),
+            parent_id: None,
+            project_id: project_id.into(),
+            slug: None,
+            agent: None,
+            model: None,
+            cost: 0.0,
+            tokens: Default::default(),
+            outcome: None,
+            time: SessionTime {
+                created: 100.0,
+                updated: 1000.0,
+                busy: busy.then_some(1000.0),
+                idle: busy.then_some(500.0),
+                viewed: None,
+                archived: None,
+            },
+            title: Some(id.into()),
+            subpath: None,
+            metadata: None,
+            permissions: None,
+            revert: None,
+            location: directory.map(|directory| LocationRef { directory }),
+            fork: None,
+        }
+    }
+
+    #[test]
+    fn running_project_ids_resolve_directories_once_per_running_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut model = AppModel::default();
+        let projects = 47;
+        let sessions = 80;
+        let mut expected = HashSet::new();
+        let mut directories = Vec::with_capacity(projects);
+        for index in 0..projects {
+            let real = temp.path().join(format!("project-{index:03}"));
+            std::fs::create_dir_all(&real).expect("create synthetic project dir");
+            let canonical = real
+                .canonicalize()
+                .expect("canonicalize synthetic project dir");
+            // A symlink (or non-canonical path on platforms without symlinks)
+            // forces `project_for_session` through `paths_match` canonicalization.
+            #[cfg(unix)]
+            let directory = {
+                let link = temp.path().join(format!("link-{index:03}"));
+                std::os::unix::fs::symlink(&canonical, &link).expect("create synthetic symlink");
+                format!("{}/", link.display())
+            };
+            #[cfg(not(unix))]
+            let directory = format!("{}\\.", canonical.display());
+            directories.push(directory);
+            model.workspace_store.projects.push(project(
+                &format!("proj-{index:03}"),
+                canonical.to_string_lossy().into_owned(),
+                None,
+            ));
+        }
+        for index in 0..sessions {
+            let project_index = index % projects;
+            let busy = index % 10 == 0;
+            let mut entry = session(
+                &format!("sess-{index:03}"),
+                &format!("opencode-dir-{project_index:03}"),
+                Some(directories[project_index].clone()),
+                busy,
+            );
+            if busy {
+                expected.insert(format!("proj-{project_index:03}"));
+            } else {
+                // Idle sessions must never pay for directory resolution.
+                entry.location = None;
+            }
+            model.sessions.push(entry);
+        }
+        let started = std::time::Instant::now();
+        let running = running_project_ids(&model);
+        let elapsed = started.elapsed();
+        assert_eq!(running, expected);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "running project lookup took {elapsed:?}; expected a single pass over sessions"
+        );
+    }
+
+    #[test]
+    fn running_project_ids_preserves_id_remote_and_archive_precedence() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let a = a.canonicalize().unwrap();
+        let b = b.canonicalize().unwrap();
+        let dir_a = a.to_string_lossy().into_owned();
+        let dir_b = b.to_string_lossy().into_owned();
+
+        let mut model = AppModel::default();
+        model.workspace_store.projects = vec![
+            project("remote-a", dir_a.clone(), Some("dev-box")),
+            project("local-b", dir_b.clone(), None),
+        ];
+        // Saved project id wins over a directory that matches another project.
+        let id_wins = session("id-wins", "local-b", Some(dir_a.clone()), true);
+        // An archived running session must not mark its project busy.
+        let mut archived = session("archived", "remote-a", Some(dir_a.clone()), true);
+        archived.time.archived = Some(999.0);
+        let idle = session("idle", "remote-a", Some(dir_a.clone()), false);
+        let active_chat = Chat::new(session("active", "unmatched", Some(dir_b.clone()), false));
+        let mut active_chat = active_chat;
+        active_chat.busy = true;
+        let active_session = active_chat.session.clone();
+        model.active = Some(active_chat);
+        model.sessions = vec![archived, idle, active_session, id_wins];
+
+        assert_eq!(
+            running_project_ids(&model),
+            HashSet::from(["local-b".into()])
+        );
     }
 }
